@@ -534,6 +534,12 @@ impl Session {
         let multi_agent_version = multi_agent_version.map(OnceLock::from).unwrap_or_default();
         let initial_multi_agent_version = multi_agent_version.get().copied();
 
+        if let InitialHistory::Resumed(resumed_history) = &initial_history
+            && let Some(status) = agent_status_from_rollout(&resumed_history.history)
+        {
+            agent_status.send_replace(status);
+        }
+
         let thread_id = match &initial_history {
             InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => {
                 ThreadId::default()

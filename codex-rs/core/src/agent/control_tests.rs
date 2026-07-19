@@ -3,6 +3,7 @@ use crate::CodexThread;
 use crate::StateDbHandle;
 use crate::ThreadManager;
 use crate::agent::agent_status_from_event;
+use crate::agent::agent_status_from_rollout;
 use crate::agent_communication::AgentCommunicationContext;
 use crate::agent_communication::AgentCommunicationKind;
 use crate::config::AgentRoleConfig;
@@ -35,6 +36,7 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::CompactedItem;
 use codex_protocol::protocol::ErrorEvent;
+use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InitialHistory;
 use codex_protocol::protocol::InterAgentCommunication;
@@ -416,6 +418,45 @@ async fn on_event_updates_status_from_task_complete() {
     }));
     let expected = AgentStatus::Completed(Some("done".to_string()));
     assert_eq!(status, Some(expected));
+}
+
+#[test]
+fn resumed_status_preserves_completion_across_session_shutdown() {
+    let items = vec![
+        RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
+            turn_id: "turn-1".to_string(),
+            started_at: None,
+            last_agent_message: Some("done".to_string()),
+            error: None,
+            completed_at: None,
+            duration_ms: None,
+            time_to_first_token_ms: None,
+        })),
+        RolloutItem::EventMsg(EventMsg::ShutdownComplete),
+    ];
+
+    assert_eq!(
+        agent_status_from_rollout(&items),
+        Some(AgentStatus::Completed(Some("done".to_string())))
+    );
+}
+
+#[test]
+fn resumed_status_marks_unterminated_turn_interrupted() {
+    let items = vec![RolloutItem::EventMsg(EventMsg::TurnStarted(
+        TurnStartedEvent {
+            turn_id: "turn-1".to_string(),
+            trace_id: None,
+            started_at: None,
+            model_context_window: None,
+            collaboration_mode_kind: ModeKind::Default,
+        },
+    ))];
+
+    assert_eq!(
+        agent_status_from_rollout(&items),
+        Some(AgentStatus::Interrupted)
+    );
 }
 
 #[tokio::test]
@@ -3509,6 +3550,43 @@ async fn resume_agent_from_rollout_reopens_open_descendants_after_manager_shutdo
     wait_for_live_thread_spawn_children(&harness.control, child_thread_id, &[grandchild_thread_id])
         .await;
 
+    for (thread, turn_id, result) in [
+        (&child_thread, "child-turn", "child result"),
+        (&grandchild_thread, "grandchild-turn", "grandchild result"),
+    ] {
+        thread.session.interrupt_task().await;
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if thread.session.active_turn.lock().await.is_none() {
+                    break;
+                }
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("child turn should stop before recording completion");
+        thread
+            .session
+            .send_event_raw(Event {
+                id: turn_id.to_string(),
+                msg: EventMsg::TurnComplete(TurnCompleteEvent {
+                    turn_id: turn_id.to_string(),
+                    started_at: None,
+                    last_agent_message: Some(result.to_string()),
+                    error: None,
+                    completed_at: None,
+                    duration_ms: None,
+                    time_to_first_token_ms: None,
+                }),
+            })
+            .await;
+        thread
+            .session
+            .flush_rollout()
+            .await
+            .expect("completed child rollout should flush");
+    }
+
     let report = harness
         .manager
         .shutdown_all_threads_bounded(Duration::from_secs(5))
@@ -3530,13 +3608,13 @@ async fn resume_agent_from_rollout_reopens_open_descendants_after_manager_shutdo
         harness.control.get_status(parent_thread_id).await,
         AgentStatus::NotFound
     );
-    assert_ne!(
+    assert_eq!(
         harness.control.get_status(child_thread_id).await,
-        AgentStatus::NotFound
+        AgentStatus::Completed(Some("child result".to_string()))
     );
-    assert_ne!(
+    assert_eq!(
         harness.control.get_status(grandchild_thread_id).await,
-        AgentStatus::NotFound
+        AgentStatus::Completed(Some("grandchild result".to_string()))
     );
 
     let _ = harness
